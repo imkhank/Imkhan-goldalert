@@ -12,42 +12,78 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - name: Check price
         env:
           TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: |
           cat > a.py <<'EOF'
           import json, os, time, urllib.request as u
+          URL = "https://ntfy.sh/" + os.environ["TOPIC"]
 
-          def get_price():
-              r = u.Request("https://api.gold-api.com/price/XAU",
-                            headers={"User-Agent": "Mozilla/5.0"})
-              return float(json.load(u.urlopen(r, timeout=20))["price"])
+          def fetch(url):
+              r = u.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              return u.urlopen(r, timeout=20).read().decode()
 
           def notify(msg):
-              u.urlopen(u.Request("https://ntfy.sh/" + os.environ["TOPIC"],
-                        data=msg.encode(), headers={"Priority": "high"}), timeout=20)
+              u.urlopen(u.Request(URL, data=msg.encode(),
+                        headers={"Priority": "high"}), timeout=20)
+
+          def read(name):
+              if not os.path.exists(name):
+                  return []
+              return [l for l in open(name).read().split("\n") if l.strip()]
+
+          def save(name, lines):
+              open(name, "w").write("\n".join(lines))
+
+          def inbox():
+              levels, seen = read("levels.txt"), read("seen.txt")
+              for row in fetch(URL + "/json?poll=1&since=all").splitlines():
+                  m = json.loads(row)
+                  if m.get("event") != "message" or m["id"] in seen:
+                      continue
+                  text = m.get("message", "").strip().lower()
+                  if text == "clear":
+                      levels = []
+                      notify("All prices removed")
+                  else:
+                      try:
+                          nums = text.replace(",", " ").split()
+                          if not all(1000 < float(n) < 20000 for n in nums):
+                              continue
+                      except ValueError:
+                          continue
+                      for n in nums:
+                          levels = [l for l in levels if l.split()[0] != n] + [n]
+                  seen.append(m["id"])
+              save("levels.txt", levels)
+              save("seen.txt", seen[-200:])
+
+          def check():
+              p = float(json.loads(fetch("https://api.gold-api.com/price/XAU"))["price"])
+              out = []
+              for line in read("levels.txt"):
+                  x = line.split()
+                  if len(x) == 1:
+                      side = "above" if float(x[0]) > p else "below"
+                      line = x[0] + " " + side
+                      notify(f"Set: {x[0]} | Now: {p}")
+                  elif len(x) == 2:
+                      level = float(x[0])
+                      if (p >= level) if x[1] == "above" else (p <= level):
+                          notify(f"GOLD ALERT {x[0]} | Now: {p}")
+                          line += " done"
+                  out.append(line)
+              save("levels.txt", out)
 
           for i in range(14):
-              try:
-                  p = get_price()
-                  out = []
-                  for line in open("levels.txt").read().split("\n"):
-                      x = line.split()
-                      if len(x) == 1:
-                          side = "above" if float(x[0]) > p else "below"
-                          line = x[0] + " " + side
-                          notify(f"Set: {x[0]} | Now: {p}")
-                      elif len(x) == 2:
-                          level = float(x[0])
-                          hit = p >= level if x[1] == "above" else p <= level
-                          if hit:
-                              notify(f"GOLD ALERT {x[0]} | Now: {p}")
-                              line = x[0] + " " + x[1] + " done"
-                      out.append(line)
-                  open("levels.txt", "w").write("\n".join(out))
-              except Exception as e:
-                  print(e)
+              for job in (inbox, check):
+                  try:
+                      job()
+                  except Exception as e:
+                      print(e)
               time.sleep(20)
           EOF
           python a.py
@@ -55,5 +91,5 @@ jobs:
         run: |
           git config user.name bot
           git config user.email bot@users.noreply.github.com
-          git add levels.txt
+          git add levels.txt seen.txt
           git diff --cached --quiet || (git commit -m update && git pull --rebase && git push)
