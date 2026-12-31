@@ -1,0 +1,59 @@
+name: Gold Alert
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: gold
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check price
+        env:
+          TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          cat > a.py <<'EOF'
+          import json, os, time, urllib.request as u
+
+          def get_price():
+              r = u.Request("https://api.gold-api.com/price/XAU",
+                            headers={"User-Agent": "Mozilla/5.0"})
+              return float(json.load(u.urlopen(r, timeout=20))["price"])
+
+          def notify(msg):
+              u.urlopen(u.Request("https://ntfy.sh/" + os.environ["TOPIC"],
+                        data=msg.encode(), headers={"Priority": "high"}), timeout=20)
+
+          for i in range(14):
+              try:
+                  p = get_price()
+                  out = []
+                  for line in open("levels.txt").read().split("\n"):
+                      x = line.split()
+                      if len(x) == 1:
+                          side = "above" if float(x[0]) > p else "below"
+                          line = x[0] + " " + side
+                          notify(f"Set: {x[0]} | Now: {p}")
+                      elif len(x) == 2:
+                          level = float(x[0])
+                          hit = p >= level if x[1] == "above" else p <= level
+                          if hit:
+                              notify(f"GOLD ALERT {x[0]} | Now: {p}")
+                              line = x[0] + " " + x[1] + " done"
+                      out.append(line)
+                  open("levels.txt", "w").write("\n".join(out))
+              except Exception as e:
+                  print(e)
+              time.sleep(20)
+          EOF
+          python a.py
+      - name: Save
+        run: |
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+          git add levels.txt
+          git diff --cached --quiet || (git commit -m update && git pull --rebase && git push)
